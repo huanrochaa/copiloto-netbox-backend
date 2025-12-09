@@ -3,6 +3,9 @@ const cors = require("cors");
 const fs = require("fs");
 const path = require("path");
 const dotenv = require("dotenv");
+const bcrypt = require("bcryptjs");
+const jwt = require("jsonwebtoken");
+const userStore = require("./userStore");
 
 dotenv.config();
 
@@ -62,8 +65,7 @@ function buscarTrechosWikiSimples(mensagemCliente, limite = 5) {
 }
 
 /**
- * Chama a API da OpenAI (Responses API) usando o backend,
- * sem expor a chave para o cliente.
+ * Chama a API da OpenAI (Responses API)
  */
 async function chamarOpenAI({ mensagemCliente, trechosWiki }) {
   const apiKey = process.env.OPENAI_API_KEY;
@@ -150,28 +152,96 @@ Com base apenas nas informações acima, escreva uma resposta pronta para o aten
 }
 
 /**
- * Middleware simples para validar um segredo entre extensão e backend
+ * Middleware para validar JWT de sessão (login)
  */
-function validarSegredo(req, res, next) {
-  const segredoConfig = process.env.COPILOTO_SECRET;
-  if (!segredoConfig) {
-    // Se não tiver segredo configurado, passa direto (cuidado em produção)
-    return next();
+function validarJWT(req, res, next) {
+  const jwtSecret = process.env.COPILOTO_JWT_SECRET;
+  if (!jwtSecret) {
+    console.error("COPILOTO_JWT_SECRET não configurado no .env");
+    return res.status(500).json({ error: "Configuração de servidor ausente" });
   }
 
-  const segredoHeader = req.header("X-Copiloto-Secret");
-  if (!segredoHeader || segredoHeader !== segredoConfig) {
-    return res.status(401).json({ error: "Não autorizado" });
+  const authHeader = req.header("Authorization") || "";
+  const [tipo, token] = authHeader.split(" ");
+
+  if (tipo !== "Bearer" || !token) {
+    return res.status(401).json({ error: "Token não fornecido" });
   }
 
+  jwt.verify(token, jwtSecret, (err, payload) => {
+    if (err) {
+      console.error("Erro ao validar JWT:", err.message);
+      return res.status(401).json({ error: "Token inválido ou expirado" });
+    }
+
+    req.user = payload; // { sub, name, iat, exp }
+    next();
+  });
+}
+
+function validarAdmin(req, res, next) {
+  if (!req.user || !req.user.isAdmin) {
+    return res.status(403).json({ error: "Acesso restrito a administradores" });
+  }
   next();
 }
 
 /**
- * Rota principal: /api/responder
- * Recebe a mensagem do cliente e devolve a resposta pronta.
+ * Rota de login: devolve um JWT se e-mail/senha estiverem corretos.
  */
-app.post("/api/responder", validarSegredo, async (req, res) => {
+app.post("/api/login", async (req, res) => {
+  try {
+    const { email, password } = req.body || {};
+
+    if (!email || !password) {
+      return res.status(400).json({ error: "email e password são obrigatórios" });
+    }
+
+    const user = userStore.getUserByEmail(email);
+
+    if (!user || user.isActive === false) {
+      return res.status(401).json({ error: "Credenciais inválidas" });
+    }
+
+    const ok = await bcrypt.compare(String(password), user.passwordHash);
+    if (!ok) {
+      return res.status(401).json({ error: "Credenciais inválidas" });
+    }
+
+    const jwtSecret = process.env.COPILOTO_JWT_SECRET;
+    if (!jwtSecret) {
+      console.error("COPILOTO_JWT_SECRET não configurado no .env");
+      return res.status(500).json({ error: "Configuração de servidor ausente" });
+    }
+
+    const token = jwt.sign(
+      {
+        sub: user.email,
+        name: user.name,
+        isAdmin: !!user.isAdmin
+      },
+      jwtSecret,
+      { expiresIn: "8h" }
+    );
+
+    return res.json({
+      token,
+      name: user.name,
+      email: user.email,
+      isAdmin: !!user.isAdmin
+    });
+  } catch (err) {
+    console.error("Erro na rota /api/login:", err);
+    return res.status(500).json({ error: "Erro interno ao realizar login" });
+  }
+});
+
+
+/**
+ * Rota principal: /api/responder
+ * Agora protegida por JWT (login obrigatório)
+ */
+app.post("/api/responder", validarJWT, async (req, res) => {
   try {
     const { mensagemCliente } = req.body || {};
 
@@ -192,7 +262,123 @@ app.post("/api/responder", validarSegredo, async (req, res) => {
   }
 });
 
+// Lista todos os usuários (admin only)
+app.get("/api/admin/users", validarJWT, validarAdmin, (req, res) => {
+  try {
+    const users = userStore.getAllUsers().map((u) => ({
+      id: u.id,
+      name: u.name,
+      email: u.email,
+      isAdmin: !!u.isAdmin,
+      isActive: u.isActive !== false,
+      createdAt: u.createdAt || null
+    }));
+    return res.json(users);
+  } catch (err) {
+    console.error("Erro em GET /api/admin/users:", err);
+    return res.status(500).json({ error: "Erro ao listar usuários" });
+  }
+});
+
+// Cria um novo usuário (admin only)
+app.post("/api/admin/users", validarJWT, validarAdmin, async (req, res) => {
+  try {
+    const { name, email, password, isAdmin } = req.body || {};
+
+    if (!name || !email || !password) {
+      return res.status(400).json({ error: "name, email e password são obrigatórios" });
+    }
+
+    const passwordHash = await bcrypt.hash(String(password), 10);
+    const id = "user-" + Date.now();
+
+    const novo = userStore.createUser({
+      id,
+      name,
+      email,
+      passwordHash,
+      isAdmin: !!isAdmin,
+      isActive: true
+    });
+
+    return res.status(201).json({
+      id: novo.id,
+      name: novo.name,
+      email: novo.email,
+      isAdmin: !!novo.isAdmin,
+      isActive: novo.isActive
+    });
+  } catch (err) {
+    console.error("Erro em POST /api/admin/users:", err);
+    if (String(err.message).includes("Já existe um usuário com este e-mail")) {
+      return res.status(409).json({ error: "Já existe um usuário com este e-mail" });
+    }
+    return res.status(500).json({ error: "Erro ao criar usuário" });
+  }
+});
+
+// Atualiza dados de um usuário (admin only)
+app.put("/api/admin/users/:id", validarJWT, validarAdmin, (req, res) => {
+  try {
+    const { id } = req.params;
+    const { name, email, isAdmin, isActive } = req.body || {};
+
+    const updates = {};
+    if (name !== undefined) updates.name = name;
+    if (email !== undefined) updates.email = email;
+    if (isAdmin !== undefined) updates.isAdmin = !!isAdmin;
+    if (isActive !== undefined) updates.isActive = !!isActive;
+
+    const atualizado = userStore.updateUser(id, updates);
+
+    return res.json({
+      id: atualizado.id,
+      name: atualizado.name,
+      email: atualizado.email,
+      isAdmin: !!atualizado.isAdmin,
+      isActive: atualizado.isActive !== false
+    });
+  } catch (err) {
+    console.error("Erro em PUT /api/admin/users/:id:", err);
+    if (String(err.message).includes("Usuário não encontrado")) {
+      return res.status(404).json({ error: "Usuário não encontrado" });
+    }
+    return res.status(500).json({ error: "Erro ao atualizar usuário" });
+  }
+});
+
+// Redefine a senha de um usuário (admin only)
+app.post("/api/admin/users/:id/reset-password", validarJWT, validarAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { password } = req.body || {};
+
+    if (!password) {
+      return res.status(400).json({ error: "password é obrigatório" });
+    }
+
+    const passwordHash = await bcrypt.hash(String(password), 10);
+    const atualizado = userStore.updateUser(id, { passwordHash });
+
+    return res.json({
+      id: atualizado.id,
+      name: atualizado.name,
+      email: atualizado.email,
+      isAdmin: !!atualizado.isAdmin,
+      isActive: atualizado.isActive !== false
+    });
+  } catch (err) {
+    console.error("Erro em POST /api/admin/users/:id/reset-password:", err);
+    if (String(err.message).includes("Usuário não encontrado")) {
+      return res.status(404).json({ error: "Usuário não encontrado" });
+    }
+    return res.status(500).json({ error: "Erro ao redefinir senha" });
+  }
+});
+
+
 const port = process.env.PORT || 3000;
 app.listen(port, () => {
   console.log(`Copiloto Netbox backend rodando na porta ${port}`);
 });
+
